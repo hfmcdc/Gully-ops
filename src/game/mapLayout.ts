@@ -19,7 +19,6 @@ export interface AABB {
   maxY: number;
   minZ: number;
   maxZ: number;
-  climbable?: boolean;
 }
 
 export const MAP_HALF_W = 34;
@@ -256,7 +255,6 @@ export function buildAllColliders(): AABB[] {
       maxY: b.y + b.h,
       minZ: b.z - b.d / 2,
       maxZ: b.z + b.d / 2,
-      climbable: b.id.includes('crate'),
     });
   }
 

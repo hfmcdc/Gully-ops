@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { buildKeralaMap, BuiltMap } from './keralaMap';
-import { buildAllColliders, AABB, SPAWN_POINTS } from './mapLayout';
+import { buildAllColliders, AABB } from './mapLayout';
 import { createRemotePlayerRig, createWeaponViewmodels, RemotePlayerRig, WeaponViewmodels } from './models';
 import { fpsSound } from './sound';
 import { PlayerState, RoundPhase, ShotEventPayload, Team, Vec3, WeaponId } from '../types';
@@ -31,27 +31,25 @@ interface EngineCallbacks {
     pitch: number;
     moving: boolean;
     sprinting: boolean;
+    epoch: number;
   }) => void;
   onSendShot: (data: {
-    origin: Vec3;
-    endPoint: Vec3;
-    hitPlayerId: string | null;
-    headshot: boolean;
+    dir: Vec3;
+    viewT: number;
+    epoch: number;
   }) => void;
+  onReload: () => void;
   onTelemetry: (data: HudTelemetry) => void;
   onPointerLockChange: (locked: boolean) => void;
 }
-
-export const IS_TOUCH = window.matchMedia('(pointer: coarse)').matches;
 
 const EYE_HEIGHT = 1.68;
 const PLAYER_RADIUS = 0.42;
 const PLAYER_HEIGHT = 1.9;
 const WALK_SPEED = 6.2;
 const SPRINT_SPEED = 9.4;
-const JUMP_VELOCITY = 10.3;
+const JUMP_VELOCITY = 7.4;
 const GRAVITY = 19.5;
-const JUMP_BUFFER_SECONDS = 0.15;
 const WEAPON_STATS: Record<
   WeaponId,
   { mag: number; reserve: number; cooldown: number; auto: boolean; kick: number; pitchKick: number; reload: number }
@@ -80,14 +78,13 @@ export class GullyEngine {
   // Local player physics state
   private pos = new THREE.Vector3(0, 0, 31);
   private velY = 0;
-  private jumpBuffer = 0;
   private grounded = true;
   private yaw = 0;
   private pitch = 0;
   private alive = true;
   private activeMatch = false;
   private phase: RoundPhase = 'prep';
-  private barriersActive = false;
+  private barriersActive = true;
   private myId: string | null = null;
   private myTeam: Team = 'blue';
 
@@ -103,18 +100,22 @@ export class GullyEngine {
 
   // Input keys
   private keys = new Set<string>();
-  private locked = IS_TOUCH;
+  private locked = false;
 
   // Network sync
   private remoteRigs = new Map<string, RemotePlayerRig>();
   private remoteTargets = new Map<string, PlayerState>();
   private sendTimer = 0;
+  private lastMoving = false;
+  private lastSprinting = false;
   private hudTimer = 0;
   private tracers: Tracer[] = [];
   private raycaster = new THREE.Raycaster();
   private rafId = 0;
   private lastTime = performance.now();
   private lobbyAngle = 0;
+  private epoch = 0;
+  private serverClock: { t: number; at: number } | null = null;
 
   constructor(container: HTMLElement, callbacks: EngineCallbacks) {
     this.container = container;
@@ -159,20 +160,22 @@ export class GullyEngine {
     y: number,
     z: number,
     yaw: number,
-    weapon: WeaponId = 'pistol',
+    weapon: WeaponId,
+    epoch: number,
+    alive: boolean,
   ) {
+    this.epoch = epoch;
     this.myId = playerId;
     this.myTeam = team;
     this.pos.set(x, y, z);
     this.yaw = yaw;
     this.pitch = 0;
     this.velY = 0;
-    this.jumpBuffer = 0;
     this.grounded = true;
-    this.alive = true;
     this.activeMatch = true;
     this.setWeapon(weapon);
-    this.weaponGroup.visible = true;
+    this.setAlive(alive);
+    this.applyCamera(0);
     this.pushHud();
   }
 
@@ -195,17 +198,37 @@ export class GullyEngine {
     });
   }
 
-  public respawnAt(x: number, y: number, z: number, yaw: number, weapon?: WeaponId) {
+  public respawnAt(x: number, y: number, z: number, yaw: number, weapon: WeaponId, epoch: number) {
+    this.epoch = epoch;
+    this.fireTimer = 0;
+    this.mouseDown = false;
     this.pos.set(x, y, z);
     this.yaw = yaw;
     this.pitch = 0;
     this.velY = 0;
-    this.jumpBuffer = 0;
     this.grounded = true;
     this.alive = true;
-    this.setWeapon(weapon ?? this.weapon);
+    this.setWeapon(weapon);
     this.weaponGroup.visible = true;
+    this.applyCamera(0);
     this.pushHud();
+  }
+
+  // The server rejected a move: go back to the last position it accepted
+  public correctPosition(x: number, y: number, z: number, epoch: number) {
+    if (epoch !== this.epoch) return;
+    this.pos.set(x, y, z);
+    this.velY = 0;
+    this.applyCamera(0);
+  }
+
+  public setServerTime(t: number) {
+    this.serverClock = { t, at: performance.now() };
+  }
+
+  private applyCamera(bobY: number) {
+    this.camera.position.set(this.pos.x, this.pos.y + EYE_HEIGHT + bobY, this.pos.z);
+    this.camera.quaternion.setFromEuler(new THREE.Euler(this.pitch, this.yaw, 0, 'YXZ'));
   }
 
   public setAlive(alive: boolean) {
@@ -226,7 +249,6 @@ export class GullyEngine {
 
   public requestPointerLock() {
     fpsSound.unlock();
-    if (IS_TOUCH) return;
     const el = this.renderer.domElement;
     if (el && document.pointerLockElement !== el) {
       try {
@@ -241,30 +263,6 @@ export class GullyEngine {
     if (document.pointerLockElement === this.renderer.domElement) {
       document.exitPointerLock();
     }
-  }
-
-  public setKey(code: string, down: boolean) {
-    if (code === 'Space' && down && !this.keys.has(code)) {
-      this.jumpBuffer = JUMP_BUFFER_SECONDS;
-    }
-    if (down) this.keys.add(code);
-    else this.keys.delete(code);
-  }
-
-  public look(dx: number, dy: number) {
-    if (!this.activeMatch || !this.alive) return;
-    this.yaw -= dx * 0.0022;
-    this.pitch = Math.max(-1.4, Math.min(1.4, this.pitch - dy * 0.0022));
-  }
-
-  public trigger(down: boolean) {
-    fpsSound.unlock();
-    this.mouseDown = down; // holding keeps the AK-47 firing
-    if (down) this.fire();
-  }
-
-  public reload() {
-    this.startReload();
   }
 
   public syncPlayers(players: PlayerState[]) {
@@ -282,7 +280,9 @@ export class GullyEngine {
         this.remoteRigs.set(p.id, rig);
       }
       rig.group.visible = p.alive;
-      rig.setHp(p.hp / p.maxHp);
+      const hpRatio = Math.max(0.01, Math.min(1, p.hp / p.maxHp));
+      rig.hpFill.scale.x = hpRatio;
+      rig.hpFill.position.x = -(1 - hpRatio) * 0.44;
     }
 
     for (const [id, rig] of this.remoteRigs.entries()) {
@@ -304,11 +304,6 @@ export class GullyEngine {
     fpsSound.playGunshot(vol * 0.72, evt.weapon);
   }
 
-  public resetToTeamSpawn() {
-    const sp = SPAWN_POINTS[this.myTeam][0];
-    this.respawnAt(sp.x, sp.y, sp.z, sp.yaw);
-  }
-
   private createTracer(start: THREE.Vector3, end: THREE.Vector3, colorHex: number) {
     const geo = new THREE.BufferGeometry().setFromPoints([start, end]);
     const mat = new THREE.LineBasicMaterial({
@@ -327,6 +322,7 @@ export class GullyEngine {
     this.reloading = true;
     this.reloadTimer = stats.reload;
     fpsSound.playReload();
+    this.callbacks.onReload();
     this.pushHud();
   }
 
@@ -369,26 +365,22 @@ export class GullyEngine {
     let endPoint = this.raycaster.ray.origin
       .clone()
       .add(this.raycaster.ray.direction.clone().multiplyScalar(85));
-    let hitPlayerId: string | null = null;
-    let headshot = false;
-
     if (hits.length > 0) {
       const hit = hits[0];
       endPoint = hit.point.clone();
-      const data = hit.object.userData as { playerId?: string; headshot?: boolean };
-      if (data && data.playerId) {
-        hitPlayerId = data.playerId;
-        headshot = Boolean(data.headshot);
-      }
     }
 
     this.createTracer(muzzleWorld, endPoint, 0xffe494);
 
+    // Send our exact position first so the server casts from the same spot
+    this.sendTransform(this.lastMoving, this.lastSprinting);
+    const { direction } = this.raycaster.ray;
+    const clock = this.serverClock;
     this.callbacks.onSendShot({
-      origin: { x: muzzleWorld.x, y: muzzleWorld.y, z: muzzleWorld.z },
-      endPoint: { x: endPoint.x, y: endPoint.y, z: endPoint.z },
-      hitPlayerId,
-      headshot,
+      dir: { x: direction.x, y: direction.y, z: direction.z },
+      // What we see is slightly in the past because remote players are smoothed
+      viewT: clock ? clock.t + (performance.now() - clock.at) - 80 : 0,
+      epoch: this.epoch,
     });
 
     if (this.ammo === 0 && this.reserve > 0) {
@@ -435,6 +427,19 @@ export class GullyEngine {
     return { x, z };
   }
 
+  private sendTransform(moving: boolean, sprinting: boolean) {
+    this.callbacks.onSendTransform({
+      x: this.pos.x,
+      y: this.pos.y,
+      z: this.pos.z,
+      yaw: this.yaw,
+      pitch: this.pitch,
+      moving,
+      sprinting,
+      epoch: this.epoch,
+    });
+  }
+
   private pushHud() {
     this.callbacks.onTelemetry({
       ammo: this.ammo,
@@ -463,6 +468,8 @@ export class GullyEngine {
 
     const moving = move.lengthSq() > 0.001;
     const sprinting = moving && (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight'));
+    this.lastMoving = moving;
+    this.lastSprinting = sprinting;
     const speed = sprinting ? SPRINT_SPEED : WALK_SPEED;
 
     if (moving) {
@@ -483,38 +490,22 @@ export class GullyEngine {
       }
     }
 
-    if (this.jumpBuffer > 0 && this.grounded) {
+    if (this.keys.has('Space') && this.grounded) {
       this.velY = JUMP_VELOCITY;
       this.grounded = false;
-      this.jumpBuffer = 0;
     }
-    this.jumpBuffer = Math.max(0, this.jumpBuffer - dt);
 
-    const prevY = this.pos.y;
     this.velY -= GRAVITY * dt;
     this.pos.y += this.velY * dt;
-    // Stand on the ground, or on any crate we were already above
-    let floor = 0;
-    for (const box of this.colliders) {
-      if (!box.climbable || prevY < box.maxY - 0.001) continue;
-      const dx = this.pos.x - Math.max(box.minX, Math.min(this.pos.x, box.maxX));
-      const dz = this.pos.z - Math.max(box.minZ, Math.min(this.pos.z, box.maxZ));
-      const supportRadius = PLAYER_RADIUS + 0.02;
-      if (dx * dx + dz * dz <= supportRadius * supportRadius) floor = Math.max(floor, box.maxY);
-    }
-    this.grounded = false;
-    if (this.pos.y <= floor) {
-      this.pos.y = floor;
+    if (this.pos.y <= 0) {
+      this.pos.y = 0;
       this.velY = 0;
       this.grounded = true;
     }
 
     // Apply camera position + subtle head bob
     const bobY = moving && this.grounded ? Math.sin(this.bobPhase) * 0.045 : 0;
-    this.camera.position.set(this.pos.x, this.pos.y + EYE_HEIGHT + bobY, this.pos.z);
-
-    const euler = new THREE.Euler(this.pitch, this.yaw, 0, 'YXZ');
-    this.camera.quaternion.setFromEuler(euler);
+    this.applyCamera(bobY);
 
     // Weapon viewmodel sway, recoil & reload animation
     this.recoilKick = Math.max(0, this.recoilKick - dt * 0.48);
@@ -531,15 +522,7 @@ export class GullyEngine {
     this.sendTimer -= dt;
     if (this.sendTimer <= 0) {
       this.sendTimer = 0.05;
-      this.callbacks.onSendTransform({
-        x: this.pos.x,
-        y: this.pos.y,
-        z: this.pos.z,
-        yaw: this.yaw,
-        pitch: this.pitch,
-        moving,
-        sprinting,
-      });
+      this.sendTransform(moving, sprinting);
     }
   }
 
@@ -609,6 +592,12 @@ export class GullyEngine {
         rig.leftLeg.rotation.x *= 0.85;
         rig.rightLeg.rotation.x *= 0.85;
       }
+      // Billboard HP bar slightly toward local camera
+      rig.hpFill.parent?.children.forEach((child) => {
+        if (child === rig.hpFill) {
+          child.lookAt(this.camera.position);
+        }
+      });
     }
 
     // Fade tracers
@@ -644,7 +633,7 @@ export class GullyEngine {
   };
 
   private onKeyDown = (e: KeyboardEvent) => {
-    this.setKey(e.code, true);
+    this.keys.add(e.code);
     if (e.code === 'KeyR' && this.activeMatch) {
       this.startReload();
     }
@@ -654,7 +643,7 @@ export class GullyEngine {
   };
 
   private onKeyUp = (e: KeyboardEvent) => {
-    this.setKey(e.code, false);
+    this.keys.delete(e.code);
   };
 
   private onMouseMove = (e: MouseEvent) => {
@@ -666,7 +655,7 @@ export class GullyEngine {
   };
 
   private onMouseDown = (e: MouseEvent) => {
-    if (IS_TOUCH || e.button !== 0 || !this.activeMatch) return;
+    if (e.button !== 0 || !this.activeMatch) return;
     if (!this.locked) {
       this.requestPointerLock();
       return;

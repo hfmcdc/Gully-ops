@@ -2,7 +2,7 @@ export type Team = 'red' | 'blue';
 
 export type WeaponId = 'pistol' | 'ak47';
 
-export type RoundPhase = 'prep' | 'live' | 'round_end' | 'match_end';
+export type RoundPhase = 'waiting' | 'prep' | 'live' | 'round_end' | 'match_end';
 
 export const TEAM_META: Record<
   Team,
@@ -59,7 +59,6 @@ export interface PlayerState {
   alive: boolean;
   moving: boolean;
   sprinting: boolean;
-  respawnAt: number;
 }
 
 export interface KillFeedItem {
@@ -77,10 +76,15 @@ export interface KillFeedItem {
 
 export interface MatchSnapshot {
   roomId: string;
-  status: 'waiting' | 'live' | 'ended';
-  timeRemaining: number;
-  scoreLimit: number;
-  scores: { red: number; blue: number };
+  round: number;
+  totalRounds: number;
+  roundRule: 'pistol' | 'choice' | 'ak47';
+  roundTitle: string;
+  phase: RoundPhase;
+  phaseTimeLeft: number; // seconds left in prep, live, or round_end
+  barriersActive: boolean;
+  scores: { red: number; blue: number }; // rounds won!
+  lastRoundWinner: Team | 'draw' | null;
   winner: Team | 'draw' | null;
   players: PlayerState[];
 }
@@ -89,7 +93,17 @@ export interface RoomInitPayload {
   playerId: string;
   roomId: string;
   team: Team;
+  epoch: number;
   snapshot: MatchSnapshot;
+}
+
+export interface SpawnPayload {
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  weapon: WeaponId;
+  epoch: number;
 }
 
 export interface ShotEventPayload {

@@ -1,7 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { io, Socket } from 'socket.io-client';
-import TouchControls from './TouchControls';
-import { GullyEngine, HudTelemetry, IS_TOUCH } from './game/GullyEngine';
+import { GullyEngine, HudTelemetry } from './game/GullyEngine';
 import { MAP_HALF_D, MAP_HALF_W } from './game/mapLayout';
 import { fpsSound } from './game/sound';
 import {
@@ -11,9 +10,12 @@ import {
   PlayerState,
   RoomInitPayload,
   ShotEventPayload,
+  SpawnPayload,
   Team,
   WeaponId,
 } from './types';
+
+const WEAPON_LABEL: Record<WeaponId, string> = { pistol: 'Pistol', ak47: 'AK-47' };
 
 function formatClock(sec: number) {
   const m = Math.floor(sec / 60);
@@ -29,7 +31,6 @@ export default function App() {
   // Lobby state
   const [name, setName] = useState(() => `Machan${Math.floor(10 + Math.random() * 89)}`);
   const [roomId, setRoomId] = useState('KERALA-1');
-  const [weapon, setWeapon] = useState<WeaponId>('pistol');
   const [connected, setConnected] = useState(false);
   const [inMatch, setInMatch] = useState(false);
 
@@ -38,7 +39,7 @@ export default function App() {
   const [myTeam, setMyTeam] = useState<Team>('blue');
   const [hp, setHp] = useState(100);
   const [alive, setAlive] = useState(true);
-  const [respawnCountdown, setRespawnCountdown] = useState(0);
+  const [joinError, setJoinError] = useState('');
   const [snapshot, setSnapshot] = useState<MatchSnapshot | null>(null);
   const [killFeed, setKillFeed] = useState<KillFeedItem[]>([]);
   const [showTabBoard, setShowTabBoard] = useState(false);
@@ -76,59 +77,71 @@ export default function App() {
     const engine = new GullyEngine(hostRef.current, {
       onSendTransform: (data) => socket.emit('player:update', data),
       onSendShot: (data) => socket.emit('player:shoot', data),
+      onReload: () => socket.emit('player:reload'),
       onTelemetry: (t) => setHud(t),
       onPointerLockChange: () => {},
     });
     engineRef.current = engine;
 
     socket.on('connect', () => setConnected(true));
-    socket.on('disconnect', () => setConnected(false));
-
-    socket.on('room:joined', (payload: RoomInitPayload) => {
-      setMyId(payload.playerId);
-      setMyTeam(payload.team);
-      setSnapshot(payload.snapshot);
-      setHp(100);
-      setAlive(true);
-      setInMatch(true);
-      const me = payload.snapshot.players.find((p) => p.id === payload.playerId);
-      engine.setIdentity(
-        payload.playerId,
-        payload.team,
-        me?.x ?? 0,
-        me?.y ?? 0,
-        me?.z ?? 31,
-        me?.yaw ?? 0,
-        me?.weapon,
-      );
-      engine.syncPlayers(payload.snapshot.players);
-      window.setTimeout(() => engine.requestPointerLock(), 80);
+    socket.on('disconnect', () => {
+      // The server has dropped us from the room, so go back to the lobby
+      setConnected(false);
+      setInMatch(false);
+      setSnapshot(null);
+      setKillFeed([]);
+      engine.setMatchMode(false);
+      engine.syncPlayers([]);
     });
+    socket.on('room:error', (e: { message: string }) => setJoinError(e.message));
 
-    socket.on('match:state', (snap: MatchSnapshot) => {
+    const applyState = (snap: MatchSnapshot) => {
       setSnapshot(snap);
-      engine.setRoundPhase(snap.status === 'live' ? 'live' : 'prep', false);
+      engine.setRoundPhase(snap.phase, snap.barriersActive);
       engine.syncPlayers(snap.players);
       const me = snap.players.find((p) => p.id === socket.id);
       if (me) {
         setHp(me.hp);
         setAlive(me.alive);
         engine.setAlive(me.alive);
-        if (!me.alive && me.respawnAt > Date.now()) {
-          setRespawnCountdown(Math.ceil((me.respawnAt - Date.now()) / 1000));
-        } else {
-          setRespawnCountdown(0);
-        }
       }
-      if (snap.status === 'ended') {
-        engine.exitPointerLock();
-      }
+      if (snap.phase === 'match_end') engine.exitPointerLock();
+    };
+
+    socket.on('room:joined', (payload: RoomInitPayload) => {
+      const me = payload.snapshot.players.find((p) => p.id === payload.playerId);
+      if (!me) return;
+      setJoinError('');
+      setMyId(payload.playerId);
+      setMyTeam(payload.team);
+      setKillFeed([]);
+      setInMatch(true);
+      engine.setIdentity(
+        payload.playerId, payload.team, me.x, me.y, me.z, me.yaw, me.weapon, payload.epoch, me.alive,
+      );
+      applyState(payload.snapshot);
+      window.setTimeout(() => engine.requestPointerLock(), 80);
     });
 
-    socket.on('room:full', () => window.alert('That room already has 2 players. Try another room code.'));
+    socket.on('match:state', applyState);
 
-    socket.on('players:tick', (players: PlayerState[]) => {
-      engine.syncPlayers(players);
+    socket.on('players:tick', (tick: { t: number; players: PlayerState[] }) => {
+      engine.setServerTime(tick.t);
+      engine.syncPlayers(tick.players);
+    });
+
+    socket.on('round:spawn', (sp: SpawnPayload) => {
+      setHp(100);
+      setAlive(true);
+      engine.respawnAt(sp.x, sp.y, sp.z, sp.yaw, sp.weapon, sp.epoch);
+    });
+
+    socket.on('round:fight', () => fpsSound.playReload());
+
+    socket.on('player:weapon', (w: { weapon: WeaponId }) => engine.setWeapon(w.weapon));
+
+    socket.on('player:correct', (c: { x: number; y: number; z: number; epoch: number }) => {
+      engine.correctPosition(c.x, c.y, c.z, c.epoch);
     });
 
     socket.on('shot:event', (evt: ShotEventPayload) => {
@@ -150,22 +163,13 @@ export default function App() {
       fpsSound.playHurt();
     });
 
-    socket.on('player:respawn', (sp: { x: number; y: number; z: number; yaw: number; weapon: WeaponId }) => {
-      setHp(100);
-      setAlive(true);
-      setRespawnCountdown(0);
-      engine.respawnAt(sp.x, sp.y, sp.z, sp.yaw, sp.weapon);
-    });
-
     socket.on('kill:feed', (item: KillFeedItem) => {
-      setKillFeed((prev) => [item, ...prev].slice(0, 5));
+      // Use local arrival time so a wrong device clock can't hide the feed
+      setKillFeed((prev) => [{ ...item, timestamp: Date.now() }, ...prev].slice(0, 5));
     });
 
     socket.on('match:reset', () => {
-      setHp(100);
-      setAlive(true);
       setKillFeed([]);
-      engine.resetToTeamSpawn();
       window.setTimeout(() => engine.requestPointerLock(), 80);
     });
 
@@ -194,14 +198,18 @@ export default function App() {
     };
   }, [inMatch]);
 
-  // Smooth respawn timer countdown
+  // Round 2 weapon choice: keys 1 and 2 work while the mouse is locked
+  const canChoose = snapshot?.phase === 'prep' && snapshot.roundRule === 'choice' && alive;
+  const chooseWeapon = (weapon: WeaponId) => socketRef.current?.emit('player:select_weapon', { weapon });
   useEffect(() => {
-    if (alive || respawnCountdown <= 0) return;
-    const t = window.setTimeout(() => {
-      setRespawnCountdown((c) => Math.max(0, c - 1));
-    }, 1000);
-    return () => window.clearTimeout(t);
-  }, [alive, respawnCountdown]);
+    if (!canChoose) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.code === 'Digit1') chooseWeapon('pistol');
+      if (e.code === 'Digit2') chooseWeapon('ak47');
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [canChoose]);
 
   // Expire kill feed entries
   useEffect(() => {
@@ -213,45 +221,13 @@ export default function App() {
     return () => window.clearInterval(t);
   }, [killFeed.length]);
 
-  const chooseWeapon = (w: WeaponId) => {
-    setWeapon(w);
-    socketRef.current?.emit('player:select_weapon', { weapon: w });
-  };
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (!inMatch) return;
-      if (e.code === 'Digit1') chooseWeapon('pistol');
-      if (e.code === 'Digit2') chooseWeapon('ak47');
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [inMatch]);
-
-  const weaponPicker = (
-    <div className="weapon-pick">
-      {(['pistol', 'ak47'] as WeaponId[]).map((w, i) => (
-        <button type="button" key={w} className={weapon === w ? 'on' : ''} onClick={() => chooseWeapon(w)}>
-          {IS_TOUCH ? '' : `${i + 1} · `}{w === 'ak47' ? 'AK-47' : 'PISTOL'}
-        </button>
-      ))}
-    </div>
-  );
-
   const handleJoin = (e: React.FormEvent) => {
     e.preventDefault();
     fpsSound.unlock();
-    if (IS_TOUCH) {
-      // Android can go fullscreen and lock landscape; iPhone ignores this and shows the rotate message
-      document.documentElement
-        .requestFullscreen?.()
-        .then(() => (screen.orientation as any).lock?.('landscape'))
-        .catch(() => {});
-    }
+    setJoinError('');
     socketRef.current?.emit('room:join', {
       roomId: roomId.trim() || 'KERALA-1',
       name: name.trim() || 'Machan',
-      weapon,
     });
   };
 
@@ -265,12 +241,17 @@ export default function App() {
   });
 
   const sortedPlayers = [...(snapshot?.players ?? [])].sort((a, b) => b.kills - a.kills);
-  const matchEnded = snapshot?.status === 'ended';
+  const matchEnded = snapshot?.phase === 'match_end';
+  const phaseLabel = {
+    waiting: 'Waiting for an opponent',
+    prep: 'Get ready',
+    live: 'Fight',
+    round_end: 'Round over',
+    match_end: 'Match over',
+  };
 
   return (
-    <div className={`gully-root ${IS_TOUCH ? 'touch' : ''}`}>
-      <div className="rotate-hint">↻ Rotate your phone to landscape</div>
-      {IS_TOUCH && inMatch && !matchEnded && engineRef.current && <TouchControls engine={engineRef.current} />}
+    <div className="gully-root">
       {/* Live 3D Kerala Town Viewport */}
       <div ref={hostRef} className="canvas-host" />
 
@@ -322,16 +303,16 @@ export default function App() {
                 </div>
               </div>
 
-              {weaponPicker}
-
               <button type="submit" className="deploy-btn" disabled={!connected}>
-                Create / Join Room
+                Join match
               </button>
 
               <p className="lobby-hint">
-                Both players enter the same room code. First to join creates the room. First to 5
-                kills wins.
+                Open a second browser window on the same URL &amp; room code (
+                <strong style={{ color: '#f4c430' }}>{roomId || 'KERALA-1'}</strong>) to play real
+                Red vs Blue multiplayer. A match is five rounds; most rounds won takes it.
               </p>
+              {joinError && <p className="join-error" role="alert">{joinError}</p>}
             </form>
           </div>
 
@@ -340,6 +321,7 @@ export default function App() {
             <span><strong>MOUSE</strong> Aim</span>
             <span><strong>LMB</strong> Shoot</span>
             <span><strong>R</strong> Reload</span>
+            <span><strong>1 / 2</strong> Pick weapon (round 2)</span>
             <span><strong>SPACE</strong> Jump</span>
             <span><strong>SHIFT</strong> Sprint</span>
             <span><strong>TAB</strong> Scoreboard</span>
@@ -378,14 +360,49 @@ export default function App() {
               <span className="score-team-val">{snapshot.scores.red}</span>
             </div>
             <div className="score-clock">
-              <span className="clock-val">{formatClock(snapshot.timeRemaining)}</span>
-              <span className="clock-sub">{snapshot.status === 'waiting' ? 'WAITING FOR PLAYER 2' : `FIRST TO ${snapshot.scoreLimit}`} · {snapshot.roomId}</span>
+              <span className="clock-val">
+                {snapshot.phase === 'waiting' || matchEnded ? '--:--' : formatClock(snapshot.phaseTimeLeft)}
+              </span>
+              <span className="clock-sub">
+                ROUND {snapshot.round}/{snapshot.totalRounds} · {phaseLabel[snapshot.phase].toUpperCase()}
+              </span>
+              <span className="clock-sub">{snapshot.roundTitle} · {snapshot.roomId}</span>
             </div>
             <div className="score-team blue">
               <span className="score-team-lbl">BLUE</span>
               <span className="score-team-val">{snapshot.scores.blue}</span>
             </div>
           </div>
+
+          {/* Round announcements */}
+          {(snapshot.phase === 'waiting' || snapshot.phase === 'prep' || snapshot.phase === 'round_end') && (
+            <div className="round-banner" role="status">
+              <h2>
+                {snapshot.phase === 'waiting' && 'Waiting for an opponent'}
+                {snapshot.phase === 'prep' && `${snapshot.roundTitle} starts in ${snapshot.phaseTimeLeft}`}
+                {snapshot.phase === 'round_end' &&
+                  (snapshot.lastRoundWinner === 'draw'
+                    ? 'Round drawn'
+                    : `${snapshot.lastRoundWinner?.toUpperCase()} wins round ${snapshot.round}`)}
+              </h2>
+              {snapshot.phase === 'waiting' && <p>Share room code {snapshot.roomId}</p>}
+              {canChoose && (
+                <div className="weapon-choice">
+                  {(['pistol', 'ak47'] as const).map((w, i) => (
+                    <button
+                      key={w}
+                      type="button"
+                      className={hud.weapon === w ? 'selected' : ''}
+                      aria-pressed={hud.weapon === w}
+                      onClick={() => chooseWeapon(w)}
+                    >
+                      {i + 1}. {WEAPON_LABEL[w]}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Kill Feed */}
           <div className="kill-feed">
@@ -449,18 +466,17 @@ export default function App() {
               <small>/ {hud.reserve}</small>
             </div>
             <div className="ammo-sub">
-              {hud.reloading ? 'RELOADING...' : `${hud.weapon === 'ak47' ? 'AK-47' : 'PISTOL'} · [R] RELOAD`}
+              {hud.reloading ? 'RELOADING...' : `${WEAPON_LABEL[hud.weapon]} · [R] reload`}
             </div>
           </div>
 
           {/* Respawn Banner */}
-          {!alive && !matchEnded && (
+          {!alive && !matchEnded && snapshot.phase !== 'round_end' && (
             <div className="respawn-banner">
-              <h2>ELIMINATED</h2>
+              <h2>{hp > 0 ? 'SPECTATING' : 'ELIMINATED'}</h2>
               <p style={{ fontFamily: 'var(--font-mono)', fontSize: '0.86rem', marginTop: 6 }}>
-                Respawning in {respawnCountdown || 1}s...
+                You rejoin next round
               </p>
-              {weaponPicker}
             </div>
           )}
 
@@ -540,7 +556,7 @@ export default function App() {
                     color: 'var(--muted)',
                   }}
                 >
-                  FINAL SCORE: RED {snapshot.scores.red} — {snapshot.scores.blue} BLUE
+                  ROUNDS WON: RED {snapshot.scores.red} — {snapshot.scores.blue} BLUE
                 </p>
                 <table className="sb-table">
                   <thead>
@@ -564,7 +580,6 @@ export default function App() {
                     ))}
                   </tbody>
                 </table>
-                {weaponPicker}
                 <button type="button" className="deploy-btn" onClick={handleRematch}>
                   Rematch — Play Again
                 </button>

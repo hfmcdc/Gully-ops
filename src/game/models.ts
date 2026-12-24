@@ -131,7 +131,7 @@ export interface RemotePlayerRig {
   rightLeg: THREE.Mesh;
   head: THREE.Mesh;
   body: THREE.Mesh;
-  setHp: (ratio: number) => void;
+  hpFill: THREE.Mesh;
   tagSprite: THREE.Sprite;
   hitMeshes: THREE.Object3D[];
 }
@@ -218,30 +218,30 @@ export function createRemotePlayerRig(
   const tagMat = new THREE.SpriteMaterial({
     map: makeNameTagTexture(name, team),
     transparent: true,
+    depthTest: false,
   });
   const tagSprite = new THREE.Sprite(tagMat);
   tagSprite.scale.set(1.5, 0.34, 1);
   tagSprite.position.set(0, 2.38, 0);
   group.add(tagSprite);
 
-  // Health bar: one camera-facing sprite, so the colour and black backing can never drift apart
-  const hpCanvas = document.createElement('canvas');
-  hpCanvas.width = 128;
-  hpCanvas.height = 16;
-  const hpTexture = new THREE.CanvasTexture(hpCanvas);
-  const setHp = (ratio: number) => {
-    const ctx = hpCanvas.getContext('2d')!;
-    ctx.fillStyle = '#000';
-    ctx.fillRect(0, 0, 128, 16);
-    ctx.fillStyle = team === 'red' ? '#ef4444' : '#3b82f6';
-    ctx.fillRect(2, 2, 124 * Math.max(0, Math.min(1, ratio)), 12);
-    hpTexture.needsUpdate = true;
-  };
-  setHp(1);
-  const hpSprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: hpTexture }));
-  hpSprite.scale.set(1, 0.125, 1);
-  hpSprite.position.set(0, 2.14, 0);
-  group.add(hpSprite);
+  // Compact HP bar below nametag
+  const hpBg = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.92, 0.09),
+    new THREE.MeshBasicMaterial({ color: 0x111827, side: THREE.DoubleSide }),
+  );
+  hpBg.position.set(0, 2.15, 0);
+  group.add(hpBg);
+
+  const hpFill = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.88, 0.06),
+    new THREE.MeshBasicMaterial({
+      color: team === 'red' ? 0xef4444 : 0x3b82f6,
+      side: THREE.DoubleSide,
+    }),
+  );
+  hpFill.position.set(0, 2.15, 0.01);
+  group.add(hpFill);
 
   return {
     group,
@@ -249,7 +249,7 @@ export function createRemotePlayerRig(
     rightLeg,
     head,
     body,
-    setHp,
+    hpFill,
     tagSprite,
     hitMeshes: [body, head, leftLeg, rightLeg],
   };
