@@ -67,8 +67,23 @@ function snapshot(room) {
 
 const sendState = (room) => io.to(room.id).emit('match:state', snapshot(room));
 
-function respawn(p) {
-  const sp = SPAWNS[p.team][0];
+// Open spots across the town used after a death
+const RANDOM_SPAWNS = [
+  [-30, -33], [-19, -33], [0, -30], [19, -33], [30, -33], [-19, -10], [-8, -16], [0, -15],
+  [14, -8], [-30, 4], [-11, 0], [0, 0], [12, 4], [-18, 10], [0, 15], [14, 22],
+  [-30, 30], [-19, 33], [0, 30], [19, 33], [30, 33], [30, 0], [-9, 27], [9, -27],
+];
+
+// Random spot, preferring ones well away from the other player
+function randomSpawn(room, p) {
+  const enemies = [...room.players.values()].filter((o) => o.id !== p.id && o.alive);
+  const far = RANDOM_SPAWNS.filter(([x, z]) => enemies.every((o) => Math.hypot(o.x - x, o.z - z) > 22));
+  const list = far.length ? far : RANDOM_SPAWNS;
+  const [x, z] = list[Math.floor(Math.random() * list.length)];
+  return { x, y: 0, z, yaw: Math.atan2(x, z) };
+}
+
+function respawn(p, sp = SPAWNS[p.team][0]) {
   Object.assign(p, sp, { pitch: 0, hp: 100, alive: true, respawnAt: 0, weapon: 'pistol' });
   io.to(p.id).emit('player:respawn', sp);
 }
@@ -229,7 +244,7 @@ setInterval(() => {
   for (const room of rooms.values()) {
     if (room.status !== 'live') continue;
     for (const p of room.players.values()) {
-      if (!p.alive && Date.now() >= p.respawnAt) respawn(p);
+      if (!p.alive && Date.now() >= p.respawnAt) respawn(p, randomSpawn(room, p));
     }
     room.timeRemaining -= 1;
     if (room.timeRemaining <= 0) endMatch(room);

@@ -274,9 +274,7 @@ export class GullyEngine {
         this.remoteRigs.set(p.id, rig);
       }
       rig.group.visible = p.alive;
-      const hpRatio = Math.max(0.01, Math.min(1, p.hp / p.maxHp));
-      rig.hpFill.scale.x = hpRatio;
-      rig.hpFill.position.x = -(1 - hpRatio) * 0.44;
+      rig.setHp(p.hp / p.maxHp);
     }
 
     for (const [id, rig] of this.remoteRigs.entries()) {
@@ -482,10 +480,20 @@ export class GullyEngine {
       this.grounded = false;
     }
 
+    const prevY = this.pos.y;
     this.velY -= GRAVITY * dt;
     this.pos.y += this.velY * dt;
-    if (this.pos.y <= 0) {
-      this.pos.y = 0;
+    // Stand on the ground, or on any crate we were already above
+    let floor = 0;
+    for (const box of this.colliders) {
+      if (!box.climbable || prevY < box.maxY - 0.001) continue;
+      const dx = this.pos.x - Math.max(box.minX, Math.min(this.pos.x, box.maxX));
+      const dz = this.pos.z - Math.max(box.minZ, Math.min(this.pos.z, box.maxZ));
+      if (dx * dx + dz * dz < PLAYER_RADIUS * PLAYER_RADIUS) floor = Math.max(floor, box.maxY);
+    }
+    this.grounded = false;
+    if (this.pos.y <= floor) {
+      this.pos.y = floor;
       this.velY = 0;
       this.grounded = true;
     }
@@ -590,12 +598,6 @@ export class GullyEngine {
         rig.leftLeg.rotation.x *= 0.85;
         rig.rightLeg.rotation.x *= 0.85;
       }
-      // Billboard HP bar slightly toward local camera
-      rig.hpFill.parent?.children.forEach((child) => {
-        if (child === rig.hpFill) {
-          child.lookAt(this.camera.position);
-        }
-      });
     }
 
     // Fade tracers
