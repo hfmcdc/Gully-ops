@@ -250,9 +250,10 @@ export class GullyEngine {
     this.pitch = Math.max(-1.4, Math.min(1.4, this.pitch - dy * 0.0022));
   }
 
-  public shoot() {
+  public trigger(down: boolean) {
     fpsSound.unlock();
-    this.fire();
+    this.mouseDown = down; // holding keeps the AK-47 firing
+    if (down) this.fire();
   }
 
   public reload() {

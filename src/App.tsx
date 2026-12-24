@@ -12,6 +12,7 @@ import {
   RoomInitPayload,
   ShotEventPayload,
   Team,
+  WeaponId,
 } from './types';
 
 function formatClock(sec: number) {
@@ -28,6 +29,7 @@ export default function App() {
   // Lobby state
   const [name, setName] = useState(() => `Machan${Math.floor(10 + Math.random() * 89)}`);
   const [roomId, setRoomId] = useState('KERALA-1');
+  const [weapon, setWeapon] = useState<WeaponId>('pistol');
   const [connected, setConnected] = useState(false);
   const [inMatch, setInMatch] = useState(false);
 
@@ -97,6 +99,7 @@ export default function App() {
         me?.y ?? 0,
         me?.z ?? 31,
         me?.yaw ?? 0,
+        me?.weapon,
       );
       engine.syncPlayers(payload.snapshot.players);
       window.setTimeout(() => engine.requestPointerLock(), 80);
@@ -147,11 +150,11 @@ export default function App() {
       fpsSound.playHurt();
     });
 
-    socket.on('player:respawn', (sp: { x: number; y: number; z: number; yaw: number }) => {
+    socket.on('player:respawn', (sp: { x: number; y: number; z: number; yaw: number; weapon: WeaponId }) => {
       setHp(100);
       setAlive(true);
       setRespawnCountdown(0);
-      engine.respawnAt(sp.x, sp.y, sp.z, sp.yaw);
+      engine.respawnAt(sp.x, sp.y, sp.z, sp.yaw, sp.weapon);
     });
 
     socket.on('kill:feed', (item: KillFeedItem) => {
@@ -210,6 +213,31 @@ export default function App() {
     return () => window.clearInterval(t);
   }, [killFeed.length]);
 
+  const chooseWeapon = (w: WeaponId) => {
+    setWeapon(w);
+    socketRef.current?.emit('player:select_weapon', { weapon: w });
+  };
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!inMatch) return;
+      if (e.code === 'Digit1') chooseWeapon('pistol');
+      if (e.code === 'Digit2') chooseWeapon('ak47');
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [inMatch]);
+
+  const weaponPicker = (
+    <div className="weapon-pick">
+      {(['pistol', 'ak47'] as WeaponId[]).map((w, i) => (
+        <button type="button" key={w} className={weapon === w ? 'on' : ''} onClick={() => chooseWeapon(w)}>
+          {IS_TOUCH ? '' : `${i + 1} · `}{w === 'ak47' ? 'AK-47' : 'PISTOL'}
+        </button>
+      ))}
+    </div>
+  );
+
   const handleJoin = (e: React.FormEvent) => {
     e.preventDefault();
     fpsSound.unlock();
@@ -223,6 +251,7 @@ export default function App() {
     socketRef.current?.emit('room:join', {
       roomId: roomId.trim() || 'KERALA-1',
       name: name.trim() || 'Machan',
+      weapon,
     });
   };
 
@@ -292,6 +321,8 @@ export default function App() {
                   />
                 </div>
               </div>
+
+              {weaponPicker}
 
               <button type="submit" className="deploy-btn" disabled={!connected}>
                 Create / Join Room
@@ -418,7 +449,7 @@ export default function App() {
               <small>/ {hud.reserve}</small>
             </div>
             <div className="ammo-sub">
-              {hud.reloading ? 'RELOADING...' : 'PISTOL · [R] RELOAD'}
+              {hud.reloading ? 'RELOADING...' : `${hud.weapon === 'ak47' ? 'AK-47' : 'PISTOL'} · [R] RELOAD`}
             </div>
           </div>
 
@@ -429,6 +460,7 @@ export default function App() {
               <p style={{ fontFamily: 'var(--font-mono)', fontSize: '0.86rem', marginTop: 6 }}>
                 Respawning in {respawnCountdown || 1}s...
               </p>
+              {weaponPicker}
             </div>
           )}
 
@@ -532,6 +564,7 @@ export default function App() {
                     ))}
                   </tbody>
                 </table>
+                {weaponPicker}
                 <button type="button" className="deploy-btn" onClick={handleRematch}>
                   Rematch — Play Again
                 </button>

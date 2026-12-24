@@ -84,8 +84,8 @@ function randomSpawn(room, p) {
 }
 
 function respawn(p, sp = SPAWNS[p.team][0]) {
-  Object.assign(p, sp, { pitch: 0, hp: 100, alive: true, respawnAt: 0, weapon: 'pistol' });
-  io.to(p.id).emit('player:respawn', sp);
+  Object.assign(p, sp, { pitch: 0, hp: 100, alive: true, respawnAt: 0, weapon: p.nextWeapon });
+  io.to(p.id).emit('player:respawn', { ...sp, weapon: p.weapon });
 }
 
 function resetMatch(room) {
@@ -112,7 +112,7 @@ function endMatch(room) {
 io.on('connection', (socket) => {
   let activeRoom = null;
 
-  socket.on('room:join', ({ roomId, name }) => {
+  socket.on('room:join', ({ roomId, name, weapon }) => {
     if (activeRoom) return;
     const room = getRoom(roomId);
     if (room.players.size >= MAX_PLAYERS) {
@@ -127,7 +127,8 @@ io.on('connection', (socket) => {
       id: socket.id,
       name: String(name || 'Machan').trim().slice(0, 14) || 'Machan',
       team,
-      weapon: 'pistol',
+      weapon: weapon === 'ak47' ? 'ak47' : 'pistol',
+      nextWeapon: weapon === 'ak47' ? 'ak47' : 'pistol',
       ...SPAWNS[team][0],
       pitch: 0,
       hp: 100,
@@ -144,6 +145,12 @@ io.on('connection', (socket) => {
     socket.emit('room:joined', { playerId: socket.id, roomId: room.id, team, snapshot: snapshot(room) });
     if (room.players.size === MAX_PLAYERS) resetMatch(room);
     else sendState(room);
+  });
+
+  // Takes effect at the next respawn or rematch
+  socket.on('player:select_weapon', ({ weapon }) => {
+    const p = activeRoom?.players.get(socket.id);
+    if (p && (weapon === 'pistol' || weapon === 'ak47')) p.nextWeapon = weapon;
   });
 
   socket.on('player:update', (data) => {
@@ -164,7 +171,7 @@ io.on('connection', (socket) => {
     const shooter = activeRoom.players.get(socket.id);
     if (!shooter || !shooter.alive) return;
 
-    const weap = 'pistol';
+    const weap = shooter.weapon;
     const dmgTable = WEAPON_DAMAGE[weap];
 
     let validHit = null;
