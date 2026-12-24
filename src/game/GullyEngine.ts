@@ -49,8 +49,9 @@ const PLAYER_RADIUS = 0.42;
 const PLAYER_HEIGHT = 1.9;
 const WALK_SPEED = 6.2;
 const SPRINT_SPEED = 9.4;
-const JUMP_VELOCITY = 7.4;
+const JUMP_VELOCITY = 10.3;
 const GRAVITY = 19.5;
+const JUMP_BUFFER_SECONDS = 0.15;
 const WEAPON_STATS: Record<
   WeaponId,
   { mag: number; reserve: number; cooldown: number; auto: boolean; kick: number; pitchKick: number; reload: number }
@@ -79,6 +80,7 @@ export class GullyEngine {
   // Local player physics state
   private pos = new THREE.Vector3(0, 0, 31);
   private velY = 0;
+  private jumpBuffer = 0;
   private grounded = true;
   private yaw = 0;
   private pitch = 0;
@@ -165,6 +167,7 @@ export class GullyEngine {
     this.yaw = yaw;
     this.pitch = 0;
     this.velY = 0;
+    this.jumpBuffer = 0;
     this.grounded = true;
     this.alive = true;
     this.activeMatch = true;
@@ -197,6 +200,7 @@ export class GullyEngine {
     this.yaw = yaw;
     this.pitch = 0;
     this.velY = 0;
+    this.jumpBuffer = 0;
     this.grounded = true;
     this.alive = true;
     this.setWeapon(weapon ?? this.weapon);
@@ -240,6 +244,9 @@ export class GullyEngine {
   }
 
   public setKey(code: string, down: boolean) {
+    if (code === 'Space' && down && !this.keys.has(code)) {
+      this.jumpBuffer = JUMP_BUFFER_SECONDS;
+    }
     if (down) this.keys.add(code);
     else this.keys.delete(code);
   }
@@ -476,10 +483,12 @@ export class GullyEngine {
       }
     }
 
-    if (this.keys.has('Space') && this.grounded) {
+    if (this.jumpBuffer > 0 && this.grounded) {
       this.velY = JUMP_VELOCITY;
       this.grounded = false;
+      this.jumpBuffer = 0;
     }
+    this.jumpBuffer = Math.max(0, this.jumpBuffer - dt);
 
     const prevY = this.pos.y;
     this.velY -= GRAVITY * dt;
@@ -490,7 +499,8 @@ export class GullyEngine {
       if (!box.climbable || prevY < box.maxY - 0.001) continue;
       const dx = this.pos.x - Math.max(box.minX, Math.min(this.pos.x, box.maxX));
       const dz = this.pos.z - Math.max(box.minZ, Math.min(this.pos.z, box.maxZ));
-      if (dx * dx + dz * dz < PLAYER_RADIUS * PLAYER_RADIUS) floor = Math.max(floor, box.maxY);
+      const supportRadius = PLAYER_RADIUS + 0.02;
+      if (dx * dx + dz * dz <= supportRadius * supportRadius) floor = Math.max(floor, box.maxY);
     }
     this.grounded = false;
     if (this.pos.y <= floor) {
@@ -634,7 +644,7 @@ export class GullyEngine {
   };
 
   private onKeyDown = (e: KeyboardEvent) => {
-    this.keys.add(e.code);
+    this.setKey(e.code, true);
     if (e.code === 'KeyR' && this.activeMatch) {
       this.startReload();
     }
@@ -644,7 +654,7 @@ export class GullyEngine {
   };
 
   private onKeyUp = (e: KeyboardEvent) => {
-    this.keys.delete(e.code);
+    this.setKey(e.code, false);
   };
 
   private onMouseMove = (e: MouseEvent) => {

@@ -46,7 +46,7 @@ export default function TouchControls({ engine }: { engine: GullyEngine }) {
       </div>
       <div className="touch-half right" onPointerDown={start(look)} onPointerMove={onLook} onPointerUp={endLook} onPointerCancel={endLook} />
       <button className="tbtn fire" onPointerDown={(e) => { e.currentTarget.setPointerCapture(e.pointerId); engine.trigger(true); }} onPointerUp={() => engine.trigger(false)} onPointerCancel={() => engine.trigger(false)}>FIRE</button>
-      <button className="tbtn jump" onPointerDown={() => engine.setKey('Space', true)} onPointerUp={() => engine.setKey('Space', false)} onPointerCancel={() => engine.setKey('Space', false)}>JUMP</button>
+      <button className="tbtn jump" onPointerDown={(e) => { e.currentTarget.setPointerCapture(e.pointerId); engine.setKey('Space', true); }} onPointerUp={() => engine.setKey('Space', false)} onPointerCancel={() => engine.setKey('Space', false)} onLostPointerCapture={() => engine.setKey('Space', false)}>JUMP</button>
       <button className="tbtn reload" onPointerDown={() => engine.reload()}>RELOAD</button>
     </div>
   );
